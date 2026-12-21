@@ -11,7 +11,9 @@ The package is built for Umbraco 17 and .NET 10 as a Razor Class Library. It use
 Large media libraries are easy to accumulate and difficult to audit. This dashboard brings the information needed for routine cleanup into one place.
 
 - Browse media items with their type, URL, upload date, file size, and reference state.
-- See at-a-glance totals for media items, items in use, unused items, storage consumption, and media types.
+- See at-a-glance totals for media items, items in use, unused items, storage consumption, duplicate images, and media types.
+- Recognise images from their thumbnails, and select a name or thumbnail to open the media item in Umbraco.
+- Find images that have been uploaded more than once, even under different names.
 - Search by name or ID, and filter by media type and whether an item has references.
 - Sort by name, type, reference count, or upload date.
 - Expand an item to inspect the content that references it and open that content directly.
@@ -44,10 +46,31 @@ Use the filters to narrow the report:
 | --- | --- |
 | Search | Finds media by name or numeric ID. |
 | Media type | Limits the report to images, files, folders, video, or audio. |
-| References | Shows all items, only items in use, or only items not in use. |
-| Sort by | Orders the results by name, type, references, newest upload, or oldest upload. |
+| References | Shows items in use (the default), items not in use, or all items. |
+| Duplicates | Shows only images that are stored more than once. |
+| Sort by | Orders the results by name, type, references, duplicate groups, newest upload, or oldest upload. |
 
-Select the chevron beside a media item to view its tracked references. The CSV export respects the active search, type, reference, and sort filters.
+Select the chevron beside a media item to view its tracked references. The CSV export respects the active search, type, reference, duplicate, and sort filters.
+
+The headline totals only follow the search, so the number of unused items is still right while the list shows items in use.
+
+## Duplicate images
+
+Images are duplicates when their files are byte-for-byte identical, whatever they are called. Resized or re-saved copies of the same picture are different files and are not reported.
+
+- The **Duplicate images** card shows how many images have an identical copy, how many different pictures that is, and the storage used by the extra copies. Select it to list them, with the copies of each picture together.
+- An image with copies has an **identical** badge. Select it to see the other copies and whether each one is in use.
+
+Select **Move unused copies to recycle bin** to clean up the whole library, or expand an image to do it for that picture only:
+
+- Only copies that are not in use are moved. One of each picture is always kept: a copy that is in use or, when none is, the oldest.
+- Each file and its references are checked again just before it is moved. Anything that changed since the last refresh is left alone.
+- Images are never deleted permanently. They can be restored from the Media recycle bin.
+- The user needs access to the Media section and to the folders the copies are in.
+
+Copies that are in use stay where they are. To remove one, point the content at another copy first.
+
+Duplicates are found during an inventory refresh. Only images that share a file size with another image are read, and results are reused until an image changes.
 
 ## Refreshing the inventory
 

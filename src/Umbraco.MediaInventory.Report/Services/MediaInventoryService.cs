@@ -2,13 +2,14 @@ using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.Hosting;
 using Serilog;
 using System.Text.Json;
+using Umbraco.Cms.Core.IO;
 using Umbraco.Cms.Core.Models;
 using Umbraco.Cms.Core.Services;
 using Umbraco.MediaInventory.Report.Models;
 
 namespace Umbraco.MediaInventory.Report.Services;
 
-public sealed class MediaInventoryService(IMemoryCache cache, IMediaService mediaService, IContentService contentService, ITrackedReferencesService trackedReferencesService, ILogger logger, IHostEnvironment? hostEnvironment = null) : IMediaInventoryService
+public sealed class MediaInventoryService(IMemoryCache cache, IMediaService mediaService, IContentService contentService, ITrackedReferencesService trackedReferencesService, ILogger logger, IHostEnvironment? hostEnvironment = null, MediaFileManager? mediaFileManager = null) : IMediaInventoryService
 {
     private const string CacheKey = "media-inventory:overview";
     private static readonly TimeSpan SevenDays = TimeSpan.FromDays(7);
@@ -30,12 +31,13 @@ public sealed class MediaInventoryService(IMemoryCache cache, IMediaService medi
         var filtered = ApplyFilters(snapshot.Items, query);
         var sorted = ApplySort(filtered, query);
 
-        // The summary deliberately omits the media-type filter, allowing the UI to show
-        // useful totals for every type while retaining search and reference filtering.
+        // The type counts deliberately omit the media-type filter, allowing the UI to show
+        // useful totals for every type while retaining the other filters.
         var summaryQuery = new MediaInventoryQuery
         {
             Search = query.Search,
-            HasReferences = query.HasReferences
+            HasReferences = query.HasReferences,
+            DuplicatesOnly = query.DuplicatesOnly
         };
 
         var typeCounts = ApplyFilters(snapshot.Items, summaryQuery)
@@ -44,9 +46,13 @@ public sealed class MediaInventoryService(IMemoryCache cache, IMediaService medi
             .Select(group => new MediaInventoryTypeCount { Type = group.Key, Count = group.Count() })
             .ToList();
 
-        var inUseTotal = ApplyFilters(snapshot.Items, summaryQuery).Count(item => item.HasReferences);
-        var unusedTotal = typeCounts.Sum(item => item.Count) - inUseTotal;
-        var totalFileSizeBytes = ApplyFilters(snapshot.Items, summaryQuery).Sum(item => item.FileSizeBytes);
+        // The headline totals only follow the search. The dashboard opens on "In use", and
+        // applying that filter here would always report zero unused items.
+        var searched = ApplyFilters(snapshot.Items, new MediaInventoryQuery { Search = query.Search }).ToList();
+        var inUseTotal = searched.Count(item => item.HasReferences);
+        var unusedTotal = searched.Count - inUseTotal;
+        var totalFileSizeBytes = searched.Sum(item => item.FileSizeBytes);
+        var duplicateGroups = searched.Where(item => item.DuplicateCount > 1).GroupBy(item => item.ContentHash).ToList();
         var total = sorted.Count;
         var skip = (page - 1) * pageSize;
         var items = sorted.Skip(skip).Take(pageSize).ToList();
@@ -57,6 +63,10 @@ public sealed class MediaInventoryService(IMemoryCache cache, IMediaService medi
             TypeCounts = typeCounts,
             InUseTotal = inUseTotal,
             UnusedTotal = unusedTotal,
+            DuplicateTotal = duplicateGroups.Sum(group => group.Count()),
+            DuplicateGroupTotal = duplicateGroups.Count,
+            DuplicateRemovableTotal = DuplicateImageDetector.FindRemovableCopies(snapshot.Items).Count,
+            DuplicateSurplusBytes = duplicateGroups.Sum(group => (group.Count() - 1) * group.First().FileSizeBytes),
             TotalFileSizeBytes = totalFileSizeBytes,
             Page = page,
             PageSize = pageSize,
@@ -70,6 +80,18 @@ public sealed class MediaInventoryService(IMemoryCache cache, IMediaService medi
         };
 
         return Task.FromResult(result);
+    }
+
+    public Task<IReadOnlyList<MediaInventoryItemDto>> GetDuplicatesAsync(int mediaId, CancellationToken cancellationToken = default)
+    {
+        var items = GetOrCreateSnapshot().Items;
+        var hash = items.FirstOrDefault(item => item.Id == mediaId)?.ContentHash;
+
+        IReadOnlyList<MediaInventoryItemDto> copies = hash is null
+            ? []
+            : items.Where(item => item.ContentHash == hash && item.Id != mediaId).OrderBy(item => item.Name).ToList();
+
+        return Task.FromResult(copies);
     }
 
     public async Task<IReadOnlyList<MediaInventoryReferenceDto>> GetReferencesAsync(int mediaId, CancellationToken cancellationToken = default)
@@ -128,7 +150,7 @@ public sealed class MediaInventoryService(IMemoryCache cache, IMediaService medi
                     Name = relatedMedia?.Name ?? relation.NodeName ?? string.Empty,
                     NodeType = relatedMedia is null ? relation.NodeType ?? string.Empty : "Media",
                     Path = relatedMedia?.Path ?? string.Empty,
-                    Url = relatedMedia is null ? string.Empty : $"/media/{relatedMedia.Id}"
+                    Url = relatedMedia is null ? string.Empty : $"/umbraco/section/media/workspace/media/edit/{relatedMedia.Key.ToString().ToLowerInvariant()}"
                 });
             }
 
@@ -229,6 +251,50 @@ public sealed class MediaInventoryService(IMemoryCache cache, IMediaService medi
         return Task.FromResult(true);
     }
 
+    public Task<IReadOnlyList<MediaInventoryItemDto>> GetRemovableDuplicatesAsync(int? mediaId, CancellationToken cancellationToken = default) =>
+        Task.FromResult<IReadOnlyList<MediaInventoryItemDto>>(FindRemovableCopies(mediaId).Select(pair => pair.Copy).ToList());
+
+    public Task<MediaInventoryDuplicateTrashResult> TrashDuplicatesAsync(int? mediaId, int userId, CancellationToken cancellationToken = default)
+    {
+        var result = new MediaInventoryDuplicateTrashResult();
+        var removedIds = new HashSet<int>();
+
+        try
+        {
+            foreach (var (copy, kept) in FindRemovableCopies(mediaId))
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+
+                // The inventory can be days old, so check both files and the references again
+                // before moving anything.
+                var media = GetUnchangedMedia(copy);
+                if (media is null || GetUnchangedMedia(kept) is null || GetUsedMediaKeys([copy.Key]).Count > 0)
+                {
+                    logger.Information("Duplicate media {MediaId} was not removed because it or the copy to keep has changed since the inventory was generated.", copy.Id);
+                    result.Skipped++;
+                    continue;
+                }
+
+                if (!mediaService.MoveToRecycleBin(media, userId).Success)
+                {
+                    logger.Warning("Duplicate media {MediaId} could not be moved to the recycle bin.", copy.Id);
+                    result.Skipped++;
+                    continue;
+                }
+
+                logger.Information("Duplicate media {MediaId} ({MediaName}) was moved to the recycle bin. Media {KeptMediaId} has the same file and was kept.", copy.Id, copy.Name, kept.Id);
+                removedIds.Add(copy.Id);
+                result.Removed++;
+            }
+        }
+        finally
+        {
+            RemoveFromSnapshot(removedIds);
+        }
+
+        return Task.FromResult(result);
+    }
+
     public async Task<Stream> ExportCsvAsync(MediaInventoryExportRequest request, CancellationToken cancellationToken = default)
     {
         var query = new MediaInventoryQuery
@@ -238,6 +304,7 @@ public sealed class MediaInventoryService(IMemoryCache cache, IMediaService medi
             Search = request.Search,
             MediaType = request.MediaType,
             HasReferences = request.HasReferences,
+            DuplicatesOnly = request.DuplicatesOnly,
             SortBy = request.SortBy,
             SortDirection = request.SortDirection
         };
@@ -246,13 +313,13 @@ public sealed class MediaInventoryService(IMemoryCache cache, IMediaService medi
         var stream = new MemoryStream();
         await using var writer = new StreamWriter(stream, new System.Text.UTF8Encoding(false), 1024, leaveOpen: true);
 
-        await writer.WriteLineAsync("Id,Name,Type,Url,HasReferences,ReferenceCount");
+        await writer.WriteLineAsync("Id,Name,Type,Url,HasReferences,ReferenceCount,DuplicateCount");
 
         foreach (var item in page.Items ?? [])
         {
             cancellationToken.ThrowIfCancellationRequested();
 
-            await writer.WriteLineAsync($"{item.Id},{EscapeCsv(item.Name)},{EscapeCsv(item.Type)},{EscapeCsv(item.Url)},{item.HasReferences},{item.ReferenceCount}");
+            await writer.WriteLineAsync($"{item.Id},{EscapeCsv(item.Name)},{EscapeCsv(item.Type)},{EscapeCsv(item.Url)},{item.HasReferences},{item.ReferenceCount},{item.DuplicateCount}");
         }
 
         await writer.FlushAsync(cancellationToken);
@@ -262,6 +329,55 @@ public sealed class MediaInventoryService(IMemoryCache cache, IMediaService medi
     }
 
     #region Helpers
+    private IEnumerable<(MediaInventoryItemDto Copy, MediaInventoryItemDto Kept)> FindRemovableCopies(int? mediaId)
+    {
+        IEnumerable<MediaInventoryItemDto> items = GetOrCreateSnapshot().Items;
+
+        if (mediaId is not null)
+        {
+            var hash = items.FirstOrDefault(item => item.Id == mediaId)?.ContentHash;
+            items = hash is null ? [] : items.Where(item => item.ContentHash == hash);
+        }
+
+        return DuplicateImageDetector.FindRemovableCopies(items);
+    }
+
+    private IMedia? GetUnchangedMedia(MediaInventoryItemDto item)
+    {
+        var media = mediaService.GetById(item.Key);
+
+        return media is not null
+            && !media.Trashed
+            && GetMediaUrl(media) == item.Url
+            && new DateTimeOffset(media.UpdateDate) == item.UpdatedDate
+                ? media
+                : null;
+    }
+
+    /// <summary>Takes trashed items out of the inventory, so the dashboard is right without a full refresh.</summary>
+    private void RemoveFromSnapshot(ISet<int> mediaIds)
+    {
+        if (mediaIds.Count == 0) return;
+
+        var current = GetOrCreateSnapshot();
+        var snapshot = new MediaInventorySnapshot
+        {
+            GeneratedAt = current.GeneratedAt,
+            Items = current.Items.Where(item => !mediaIds.Contains(item.Id)).ToList()
+        };
+
+        foreach (var group in snapshot.Items.Where(item => item.DuplicateCount > 0).GroupBy(item => item.ContentHash))
+        {
+            var copies = group.ToList();
+            foreach (var copy in copies)
+                copy.DuplicateCount = copies.Count > 1 ? copies.Count : 0;
+        }
+
+        _catalogue.RemoveAll(item => mediaIds.Contains(item.Id));
+        cache.Set(CacheKey, snapshot, CreateCacheEntryOptions());
+        PersistSnapshot(snapshot);
+    }
+
     private static IEnumerable<MediaInventoryItemDto> ApplyFilters(IEnumerable<MediaInventoryItemDto> items, MediaInventoryQuery query)
     {
         var result = items.AsEnumerable();
@@ -278,6 +394,9 @@ public sealed class MediaInventoryService(IMemoryCache cache, IMediaService medi
         if (query.HasReferences.HasValue)
             result = result.Where(x => x.HasReferences == query.HasReferences.Value);
 
+        if (query.DuplicatesOnly)
+            result = result.Where(x => x.DuplicateCount > 1);
+
         return result;
     }
 
@@ -293,6 +412,8 @@ public sealed class MediaInventoryService(IMemoryCache cache, IMediaService medi
             "references" => sortDirection == "desc"
                 ? items.OrderByDescending(x => x.ReferenceCount).ThenBy(x => x.Name).ToList()
                 : items.OrderBy(x => x.ReferenceCount).ThenBy(x => x.Name).ToList(),
+            // Keeps the copies of one image next to each other, largest groups first.
+            "duplicates" => items.OrderByDescending(x => x.DuplicateCount).ThenBy(x => x.ContentHash).ThenBy(x => x.Name).ToList(),
             "createdDate" => sortDirection == "desc"
                 ? items.OrderByDescending(x => x.CreatedDate).ThenBy(x => x.Name).ToList()
                 : items.OrderBy(x => x.CreatedDate).ThenBy(x => x.Name).ToList(),
@@ -487,6 +608,8 @@ public sealed class MediaInventoryService(IMemoryCache cache, IMediaService medi
             reportProgress?.Invoke(processed);
         }
 
+        MarkDuplicateImages(items, cancellationToken);
+
         _catalogue.Clear();
         _catalogue.AddRange(items);
 
@@ -495,6 +618,25 @@ public sealed class MediaInventoryService(IMemoryCache cache, IMediaService medi
             GeneratedAt = DateTimeOffset.UtcNow,
             Items = items
         };
+    }
+
+    private void MarkDuplicateImages(IReadOnlyCollection<MediaInventoryItemDto> items, CancellationToken cancellationToken)
+    {
+        if (mediaFileManager is null) return;
+
+        var fileSystem = mediaFileManager.FileSystem;
+        var previousItems = _catalogue.Count > 0 ? _catalogue.ToList() : LoadPersistedSnapshot()?.Items;
+
+        DuplicateImageDetector.MarkDuplicates(
+            items,
+            url =>
+            {
+                var path = fileSystem.GetRelativePath(url);
+                return fileSystem.FileExists(path) ? fileSystem.OpenFile(path) : null;
+            },
+            previousItems,
+            (item, ex) => logger.Warning(ex, "Unable to read media {MediaId} while looking for duplicate images.", item.Id),
+            cancellationToken);
     }
 
     private void AddBatchToSnapshot(IReadOnlyCollection<IMedia> mediaBatch, ICollection<MediaInventoryItemDto> destination)
@@ -558,6 +700,7 @@ public sealed class MediaInventoryService(IMemoryCache cache, IMediaService medi
         return new MediaInventoryItemDto
         {
             Id = media.Id,
+            Key = media.Key,
             Name = media.Name ?? string.Empty,
             Type = type,
             Url = url,
