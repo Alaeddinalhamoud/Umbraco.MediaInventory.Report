@@ -51,6 +51,44 @@ public sealed class MediaInventoryServiceTests
     }
 
     [Fact]
+    public async Task GetPageAsync_HeadlineTotalsDoNotFollowTheReferenceFilter()
+    {
+        using MemoryCache cache = new(new MemoryCacheOptions());
+        MediaInventoryService service = CreateService(cache, CreateItems());
+
+        MediaInventoryPageResult result = await service.GetPageAsync(new MediaInventoryQuery { HasReferences = true });
+
+        Assert.Equal(1, result.Total);
+        Assert.Equal(1, result.InUseTotal);
+        Assert.Equal(2, result.UnusedTotal);
+        Assert.Equal(60, result.TotalFileSizeBytes);
+    }
+
+    [Fact]
+    public async Task Duplicates_AreCountedFilteredGroupedAndListed()
+    {
+        using MemoryCache cache = new(new MemoryCacheOptions());
+        MediaInventoryService service = CreateService(cache,
+        [
+            new() { Id = 1, Name = "A", Type = "Image", FileSizeBytes = 10, ContentHash = "X", DuplicateCount = 2 },
+            new() { Id = 2, Name = "B", Type = "Image", FileSizeBytes = 20, ContentHash = "Y", DuplicateCount = 3 },
+            new() { Id = 3, Name = "C", Type = "Image", FileSizeBytes = 10, ContentHash = "X", DuplicateCount = 2, HasReferences = true },
+            new() { Id = 4, Name = "D", Type = "Image", FileSizeBytes = 20, ContentHash = "Y", DuplicateCount = 3 },
+            new() { Id = 5, Name = "E", Type = "Image", FileSizeBytes = 20, ContentHash = "Y", DuplicateCount = 3 },
+            new() { Id = 6, Name = "F", Type = "Image", FileSizeBytes = 20, ContentHash = "Z" }
+        ]);
+
+        MediaInventoryPageResult result = await service.GetPageAsync(new MediaInventoryQuery { DuplicatesOnly = true, SortBy = "duplicates" });
+
+        Assert.Equal([2, 4, 5, 1, 3], result.Items.Select(item => item.Id));
+        Assert.Equal(5, result.DuplicateTotal);
+        Assert.Equal(2, result.DuplicateGroupTotal);
+        Assert.Equal(50, result.DuplicateSurplusBytes);
+        Assert.Equal([3], (await service.GetDuplicatesAsync(1)).Select(item => item.Id));
+        Assert.Empty(await service.GetDuplicatesAsync(6));
+    }
+
+    [Fact]
     public async Task GetPageAsync_NormalizesInvalidPagingValues()
     {
         using MemoryCache cache = new(new MemoryCacheOptions());
@@ -77,7 +115,7 @@ public sealed class MediaInventoryServiceTests
         string csv = await reader.ReadToEndAsync();
 
         Assert.Equal(
-            "Id,Name,Type,Url,HasReferences,ReferenceCount\n7,\"Hero, \"\"desktop\"\"\",Image,\"/media/hero,image.jpg\",True,1\n",
+            "Id,Name,Type,Url,HasReferences,ReferenceCount,DuplicateCount\n7,\"Hero, \"\"desktop\"\"\",Image,\"/media/hero,image.jpg\",True,1,0\n",
             csv.Replace("\r\n", "\n"));
     }
 

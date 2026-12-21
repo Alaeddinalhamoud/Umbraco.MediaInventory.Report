@@ -7,6 +7,7 @@ public sealed class MediaInventoryExportRequest
     public string? Search { get; set; }
     public string? MediaType { get; set; }
     public bool? HasReferences { get; set; }
+    public bool DuplicatesOnly { get; set; }
     public string SortBy { get; set; } = "name";
     public string SortDirection { get; set; } = "asc";
 }
